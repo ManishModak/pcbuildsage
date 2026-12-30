@@ -382,24 +382,6 @@ export class SqlCatalogRepository implements CatalogRepository {
 
     const whereClause = where.length > 0 ? where.join(" AND ") : "1=1";
 
-    if (limit === 0) {
-      const countRow = await this.driver.get<{ total_matches?: number; count?: number }>(
-        `SELECT COUNT(*) AS total_matches FROM products WHERE ${whereClause}`,
-        params,
-        effectiveScope
-      );
-      const totalMatching = Number(countRow?.total_matches ?? countRow?.count ?? 0);
-      return {
-        results: [],
-        items: [],
-        total_matching: totalMatching,
-        totalCount: totalMatching,
-        returned: 0,
-        has_more: totalMatching > 0,
-        scope: { country_code: countryCode, currency }
-      };
-    }
-
     const hasRegistryFilters = Boolean(
       input.model_id ||
       input.min_gpu_clearance_mm !== undefined ||
@@ -417,6 +399,62 @@ export class SqlCatalogRepository implements CatalogRepository {
       input.min_wattage !== undefined ||
       (input.brands && input.brands.length > 0)
     );
+
+    if (limit === 0) {
+      // When registry filters are present, a plain SQL COUNT(*) would ignore
+      // them (they are applied in-memory after spec resolution), so run the
+      // filtered scan and count its matches instead.
+      if (!hasRegistryFilters) {
+        const countRow = await this.driver.get<{ total_matches?: number; count?: number }>(
+          `SELECT COUNT(*) AS total_matches FROM products WHERE ${whereClause}`,
+          params,
+          effectiveScope
+        );
+        const totalMatching = Number(countRow?.total_matches ?? countRow?.count ?? 0);
+        return {
+          results: [],
+          items: [],
+          total_matching: totalMatching,
+          totalCount: totalMatching,
+          returned: 0,
+          has_more: totalMatching > 0,
+          scope: { country_code: countryCode, currency }
+        };
+      }
+
+      let filteredCount = 0;
+      const batchSize = 250;
+      let dbOffset = 0;
+      while (true) {
+        const rawRows = await this.driver.all(
+          `SELECT * FROM products WHERE ${whereClause} ORDER BY ${SORT_COLUMNS.price} ASC LIMIT ? OFFSET ?`,
+          [...params, batchSize, dbOffset],
+          effectiveScope
+        );
+        const rows = rawRows.map(rowToProduct);
+        if (rows.length === 0) break;
+        dbOffset += rows.length;
+        for (const product of rows) {
+          const registry = this.resolveProductSpec(product, effectiveScope);
+          const offerSpecs = parseOfferSpecs(product.specs);
+          const resolvedSpec = registry?.spec ?? (offerSpecs as RegistrySpec | undefined);
+          if (this.matchesRegistryFilters(product, resolvedSpec, input, registry?.key ?? product.registry_key ?? undefined)) {
+            filteredCount++;
+          }
+        }
+        if (rows.length < batchSize) break;
+      }
+      const totalMatching = filteredCount;
+      return {
+        results: [],
+        items: [],
+        total_matching: totalMatching,
+        totalCount: totalMatching,
+        returned: 0,
+        has_more: totalMatching > 0,
+        scope: { country_code: countryCode, currency }
+      };
+    }
 
     // A spread needs every match, so it reads them in one query instead of
     // one round trip per 250 rows (remote drivers pay per query).
